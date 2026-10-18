@@ -1088,6 +1088,14 @@ def train_dynamic(
     sae_hidden: Optional[int]      = None,
     sae_extra: Optional[int]       = None,
     sae_width_delta: Optional[float] = None,
+    # Quando informados, substituem default_model_arch() / gen_concrete_arch():
+    # e por aqui que a varredura de ablation_dynamic.py passa cada ModelArch do
+    # sweep (larguras, ativacoes e bias que default_model_arch nao expressa) e
+    # as larguras ja resolvidas. Passar concrete_arch importa para o tipo ALT,
+    # cujas larguras sao sorteadas: recomputa-las aqui daria uma rede diferente
+    # da que o processo pai registrou em concrete_arch.json.
+    model_arch: Optional[ModelArch] = None,
+    concrete_arch: Optional[List[LayersConfig]] = None,
     insertion: str           = "CRT",
     layer_mode: str          = "M4",
     mutation: str            = "Hidden",
@@ -1189,11 +1197,11 @@ def train_dynamic(
     min_replay    = (int(min_replay) if min_replay is not None
                      else max(floor_, mult_ * batch_size))
 
-    is_sae        = (model == RSAE)
-    concrete_arch = None
-    model_arch    = None
+    is_sae = (model == RSAE)
 
     if not is_sae:
+        model_arch    = None
+        concrete_arch = None
         agent = TorchDDQN(
             sequential_list = list(hidden),
             state_size      = env.state_size,
@@ -1213,14 +1221,17 @@ def train_dynamic(
         mode_type     = LayerModeType.from_tag(layer_mode)
         mutation_mode = MutationMode[mutation]
         insert_type   = LayerInsertionType(insertion)
-        model_arch    = default_model_arch(max_layers, sae_hidden, sae_extra,
-                                           sae_width_delta)
+        model_arch    = model_arch or default_model_arch(
+            max_layers, sae_hidden, sae_extra, sae_width_delta)
+        max_layers    = model_arch.max_layers
 
         # Mesma largura base do fast_experiment_1: o tamanho de uma Q-table
         # tabular (acoes * celulas), que gen_concrete_arch depois escala pelos
         # multiplicadores da ModelArch.
         base_width    = env.action_size * topo.rows * topo.cols
-        concrete_arch = gen_concrete_arch(base_width, env, model_arch, insert_type)
+        if concrete_arch is None:
+            concrete_arch = gen_concrete_arch(base_width, env, model_arch,
+                                              insert_type)
 
         reserved_cfg = build_reserved_layers(
             env, concrete_arch, model_arch, mode_type, mutation_mode,
@@ -1338,8 +1349,18 @@ def train_dynamic(
     eval_history: List[float] = []
     evals_at_last_branch      = 0
 
+    # Contadores das colunas escritas no vocabulario de
+    # ablation.metrics.ModelTrainMetrics -- ver o bloco antes de rows.append().
+    cum_goals         = 0
+    window_goal_count = 0
+    # Numero de camadas Linear/StackedLayer ativas. No denso a rede tem
+    # len(hidden) camadas ocultas mais a projecao final que TorchDDQN
+    # acrescenta, entao sao len(hidden) + 1 -- nao len(hidden).
+    dense_layers      = len(list(hidden)) + 1
+
     for episode in range(episodes):
         ep_t0 = time.perf_counter()
+        branch_at_ep_start = current_branch
 
         if curriculum:
             # Rampa simples por distancia BFS; so ativa com --curriculum.
@@ -1459,7 +1480,7 @@ def train_dynamic(
             "epsilon":        float(agent.epsilon),
             "real_pushed":    n_real,
             "her_pushed":     n_her,
-            "active_layers":  (current_branch + 1) if is_sae else len(hidden),
+            "active_layers":  (current_branch + 1) if is_sae else dense_layers,
             "parameters":     sae_param_count(agent) if is_sae else
                               sum(p.numel() for p in agent.policy_net.parameters()),
             "replay_size":    len(agent.replay),
@@ -1602,6 +1623,30 @@ def train_dynamic(
                         print(f"[ep {episode+1:>6}] camada {current_branch+1}/"
                               f"{max_layers} ativada  ({motivo}, "
                               f"params {sae_param_count(agent):,})")
+
+        # ── colunas no vocabulario de ablation.metrics.ModelTrainMetrics ────
+        # Escritas aqui, e nao junto do resto do `row`, porque os criterios
+        # 'plateau' e 'slope' inserem camadas DENTRO do bloco de avaliacao
+        # acima: antes dele `current_branch` ainda e o valor do episodio
+        # anterior. Sem estas colunas, ablation_traversal_plot.py le o CSV mas
+        # nao encontra success_rate / cumulative_goals / branchs e os preenche
+        # com zero, produzindo graficos vazios.
+        cum_goals += int(reached)
+        window_goal_count += int(reached)
+        success_rate = 0.0
+        if episode >= rolling_window:
+            window_goal_count -= ep_reached[episode - rolling_window]
+            success_rate = (window_goal_count / rolling_window) * 100.0
+
+        active_layers = (current_branch + 1) if is_sae else dense_layers
+        row["active_layers"]      = active_layers
+        row["cumulative_goals"]   = cum_goals
+        row["success_rate"]       = success_rate
+        # 'branchs' recebe a contagem de camadas ATIVAS (nao o numero de
+        # insercoes), para que denso e SAE fiquem na mesma escala: o denso
+        # aparece constante em dense_layers e o SAE sobe de 1 ate max_layers.
+        row["branchs"]            = active_layers
+        row["branch_inserted_in"] = int(current_branch > branch_at_ep_start)
 
         rows.append(row)
 

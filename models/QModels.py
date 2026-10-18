@@ -1,4 +1,5 @@
 import torch
+import traceback
 
 torch.set_num_threads(2)
 if torch.cuda.is_available():
@@ -604,6 +605,9 @@ class TorchDDQN:
             else:
                 loss = elem_loss.mean()
             self.loss = loss.item()
+            if not np.isfinite(self.loss): 
+                print(f"[NaN @ ep?] loss={self.loss}")
+                print(traceback.print_stack())
 
             self.optimizer.zero_grad(set_to_none=True)
             self.scaler.scale(loss).backward()
@@ -624,6 +628,9 @@ class TorchDDQN:
             else:
                 loss = elem_loss.mean()
             self.loss = loss.item()  # FIX: store scalar, not tensor
+            if not np.isfinite(self.loss): 
+                print(f"[NaN @ ep?] loss={self.loss}")
+                print(traceback.print_stack())
 
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -873,6 +880,9 @@ class SAECollabDDQN:
             else:
                 loss = elem_loss.mean()
             self.loss = loss.item()
+            if not np.isfinite(self.loss): 
+                print(f"[NaN @ ep?] loss={self.loss}")
+                print(traceback.print_stack())
 
             self.optimizer.zero_grad(set_to_none=True)
             self.scaler.scale(loss).backward()
@@ -893,6 +903,9 @@ class SAECollabDDQN:
             else:
                 loss = elem_loss.mean()
             self.loss = loss.item()  # FIX: store scalar, not tensor
+            if not np.isfinite(self.loss): 
+                print(f"[NaN @ ep?] loss={self.loss}")
+                print(traceback.print_stack())
 
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -1133,7 +1146,10 @@ class ReservedSAECollabDDQN:
             else:
                 loss = elem_loss.mean()
             self.loss = loss.item()
-
+            if not np.isfinite(self.loss): 
+                print(f"[NaN @ ep?] loss={self.loss}")
+                print(traceback.print_stack())
+            
             self.optimizer.zero_grad(set_to_none=True)
             self.scaler.scale(loss).backward()
             self.scaler.unscale_(self.optimizer)
@@ -1153,6 +1169,9 @@ class ReservedSAECollabDDQN:
             else:
                 loss = elem_loss.mean()
             self.loss = loss.item()  # FIX: store scalar, not tensor
+            if not np.isfinite(self.loss): 
+                print(f"[NaN @ ep?] loss={self.loss}")
+                print(traceback.print_stack())
 
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()

@@ -19,8 +19,24 @@ def get_specific_directories(root_dir, target_name):
     return specific_dirs
 
 class SearchFilter:
-    def __init__(self, *names):
-        self.allowed = names
+    """Filtro por substring no caminho completo.
+
+    Por padrao os nomes sao alternativas (OR), que e o uso original -- varios
+    apelidos do mesmo grupo, como SearchFilter("COORDS", "COORDS_NORM_nls_2").
+    Com require_all=True eles viram condicoes simultaneas (AND), necessario
+    para cruzar dois eixos, como arquitetura X tipo de insercao.
+    """
+
+    def __init__(self, *names, require_all: bool = False):
+        self.allowed     = names
+        self.require_all = require_all
+
+    def matches(self, path: str) -> bool:
+        # Normaliza a barra para que um filtro possa ancorar um componente do
+        # caminho como "/CRT/" sem depender do separador do sistema.
+        path = path.replace("\\", "/")
+        test = all if self.require_all else any
+        return test(name in path for name in self.allowed)
 
 SearchResult: TypeAlias = Dict[str, Dict[str, List[str]]]
 
@@ -38,7 +54,7 @@ def traversal_search(base: str,
             fullpath = os.path.join(dirpath, filename)
 
             for f_key, f in filters.items():
-                if not any(name in fullpath for name in f.allowed):
+                if not f.matches(fullpath):
                     continue
 
                 for target_key, target_tail in targets.items():
@@ -554,6 +570,7 @@ def ablation_traverse(search_base, search_targets, search_filters, plot_save_pat
         x_lim_max = len(all_baselines_compiled.comp_metrics[target_metrics_keys[0]]) - 1
     else:
         x_lim_max = x_max
+    
     plot_compiled_metrics(
         compiled_metrics,
         f_keys=list(search_filters.keys()),

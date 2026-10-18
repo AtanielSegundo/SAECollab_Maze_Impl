@@ -11,7 +11,9 @@ import pyray as pr
 
 from dynamic_maze_start_goal import (
     MazeTopology, DynamicGoalMazeEnv, TorchDDQN, load_trained_run, q_values,
+    WALL, _ACTIONS, _ADR, _ADC,
 )
+from env.MazeEnv import GridCell
 
 
 """
@@ -33,6 +35,8 @@ CONTROLES
     C                 caminho otimo do BFS por cima (ground truth)
     T                 rastro do agente
     P                 setas da politica gulosa em cada celula
+    B                 poe / tira obstaculo na celula sob o mouse
+    Q                 painel lateral com softmax(Q) da posicao atual
     LEFT / RIGHT      mais lento / mais rapido
     ESC               sair
 
@@ -45,8 +49,9 @@ USO
 
 WINDOW_W = 1280
 WINDOW_H = 720
-HUD_H    = 118
+HUD_H    = 140
 PAD      = 16
+PANEL_W  = 320
 
 C_BG       = pr.Color(24,  26,  32,  255)
 C_WALL     = pr.Color(52,  56,  68,  255)
@@ -58,6 +63,10 @@ C_AGENT    = pr.Color(250, 204, 62,  255)
 C_TRAIL    = pr.Color(250, 204, 62,  90)
 C_OPT      = pr.Color(90,  150, 240, 110)
 C_ARROW    = pr.Color(120, 124, 140, 255)
+C_BEST     = pr.Color(50,  110, 220, 255)
+C_OBST     = pr.Color(245, 140, 40,  255)
+C_GHOST    = pr.Color(245, 140, 40,  80)
+C_PANEL    = pr.Color(30,  33,  40,  255)
 C_TXT      = pr.Color(238, 240, 246, 255)
 C_DIM      = pr.Color(150, 154, 166, 255)
 C_OK       = pr.Color(96,  214, 140, 255)
@@ -102,10 +111,11 @@ class GridView:
 
     def __init__(self, rows: int, cols: int):
         self.rows, self.cols = rows, cols
+        self.right = 0              # largura reservada para o painel lateral
         self.recompute()
 
     def recompute(self) -> None:
-        w = pr.get_screen_width()  - 2 * PAD
+        w = pr.get_screen_width()  - 2 * PAD - self.right
         h = pr.get_screen_height() - HUD_H - 2 * PAD
         self.cell = max(4, int(min(w / self.cols, h / self.rows)))
         gw = self.cell * self.cols
@@ -200,19 +210,97 @@ class Episode:
             self.dead   = True
             self.reason = "LIMITE"
 
+    def refresh_obs(self) -> None:
+        """Reescreve a observacao corrente apos mudar as paredes (o sensor de
+        acoes possiveis depende delas), sem perder o historico do episodio."""
+        self.env._write_prefix(self.env._obs, self.env.cur_idx)
+        self.state = self.env._tensor()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Obstaculos editaveis
+# ─────────────────────────────────────────────────────────────────────────────
+
+class LazyDist:
+    """Substitui topo.dist depois de uma edicao: o all-pairs inteiro seria
+    caro (e o cache em disco e do maze original), mas o viewer so consulta
+    dist[:, goal]. Como os movimentos sao simetricos, a coluna do goal e um
+    BFS a partir dele, calculado sob demanda."""
+
+    def __init__(self, topo: MazeTopology):
+        self.topo = topo
+        self.cols: Dict[int, np.ndarray] = {}
+
+    def __getitem__(self, key):
+        i, j = key
+        j = int(j)
+        col = self.cols.get(j)
+        if col is None:
+            col = self.cols[j] = self.topo._bfs_from(j)
+        return col[i]
+
+
+class Obstacles:
+    """Paredes originais do .maze + obstaculos colocados pelo usuario.
+
+    - parede original intacta   -> C_WALL
+    - obstaculo do usuario      -> C_OBST (laranja)
+    - parede original removida  -> C_GHOST (laranja translucido por cima)
+    """
+
+    def __init__(self, topo: MazeTopology, env: DynamicGoalMazeEnv):
+        self.topo, self.env = topo, env
+        topo.grid  = topo.grid.copy()           # nao mexe no grid do MazeEnv
+        self.orig  = ~topo.walkable.copy()
+        self.user  = np.zeros(topo.n, dtype=bool)
+
+    def toggle(self, idx: int) -> None:
+        t = self.topo
+        if t.walkable[idx]:
+            self.user[idx] = True
+            t.grid.flat[idx] = WALL
+        else:
+            self.user[idx] = False
+            t.grid.flat[idx] = GridCell.OPEN.value
+        self._rebuild()
+
+    def _rebuild(self) -> None:
+        t = self.topo
+        t.walkable = t.grid.reshape(-1) != WALL
+        t.nav      = np.flatnonzero(t.walkable).astype(np.int32)
+        t.nbr      = t._build_neighbours()
+        t.dist     = LazyDist(t)
+        if self.env._use_pa:
+            self.env._pa = (t.nbr >= 0).astype(np.float32)
+
+    def cell_color(self, idx: int) -> Tuple[pr.Color, Optional[pr.Color]]:
+        """(cor base, overlay opcional) da celula."""
+        if self.user[idx]:
+            return C_OBST, None
+        if not self.topo.walkable[idx]:
+            return C_WALL, None
+        return C_OPEN, (C_GHOST if self.orig[idx] else None)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Desenho
 # ─────────────────────────────────────────────────────────────────────────────
 
-def draw_maze(gv: GridView, topo: MazeTopology) -> None:
+def draw_cell(x: int, y: int, s: int, obst: Obstacles, idx: int,
+              grid_lines: bool) -> None:
+    base, overlay = obst.cell_color(idx)
+    pr.draw_rectangle(x, y, s, s, base)
+    if overlay is not None:
+        pr.draw_rectangle(x, y, s, s, overlay)
+    if grid_lines and obst.topo.walkable[idx]:
+        pr.draw_rectangle_lines(x, y, s, s, C_GRID)
+
+
+def draw_maze(gv: GridView, topo: MazeTopology, obst: Obstacles) -> None:
     for r in range(topo.rows):
         for c in range(topo.cols):
-            x, y, w, h = gv.cell_rect(r, c)
-            wall = not topo.walkable[r * topo.cols + c]
-            pr.draw_rectangle(x, y, w, h, C_WALL if wall else C_OPEN)
-            if not wall and gv.cell >= 10:
-                pr.draw_rectangle_lines(x, y, w, h, C_GRID)
+            x, y, s, _ = gv.cell_rect(r, c)
+            draw_cell(x, y, s, obst, r * topo.cols + c, gv.cell >= 10)
 
 
 def draw_optimal(gv: GridView, topo: MazeTopology, start: int, goal: int) -> None:
@@ -238,6 +326,40 @@ def draw_trail(gv: GridView, topo: MazeTopology, trail: Sequence[int]) -> None:
         pr.draw_rectangle(x + pad, y + pad, w - 2 * pad, h - 2 * pad, C_TRAIL)
 
 
+ArrowVerts = Tuple[Tuple[float, float], ...]
+
+
+def arrow_verts(tx: float, ty: float, ux: float, uy: float, length: float,
+                half_body_w: float, half_head_w: float,
+                head_len: float) -> ArrowVerts:
+    """Vertices de uma seta com cauda em (tx, ty) e ponta em t + u * length.
+
+    Retorna (p1, p2, p3, p4) do corpo e (left, tip, right) da cabeca, na
+    mesma ordem do renderer C (o raylib descarta triangulos na ordem errada).
+    A cabeca encolhe se a seta for menor que ela.
+    """
+    head_len = min(head_len, length)
+    body_len = length - head_len
+    px, py = -uy, ux
+    bex, bey = tx + ux * body_len, ty + uy * body_len
+    return (
+        (tx  + px * half_body_w, ty  + py * half_body_w),
+        (bex + px * half_body_w, bey + py * half_body_w),
+        (bex - px * half_body_w, bey - py * half_body_w),
+        (tx  - px * half_body_w, ty  - py * half_body_w),
+        (bex + px * half_head_w, bey + py * half_head_w),
+        (bex + ux * head_len,    bey + uy * head_len),
+        (bex - px * half_head_w, bey - py * half_head_w),
+    )
+
+
+def draw_arrow(verts: ArrowVerts, ox: float, oy: float, color: pr.Color) -> None:
+    p1, p2, p3, p4, hl, ht, hr = (pr.Vector2(ox + dx, oy + dy) for dx, dy in verts)
+    pr.draw_triangle(p1, p2, p3, color)
+    pr.draw_triangle(p1, p3, p4, color)
+    pr.draw_triangle(hl, ht, hr, color)
+
+
 def draw_policy(gv: GridView, topo: MazeTopology, env: DynamicGoalMazeEnv,
                 agent: TorchDDQN, goal: int) -> None:
     """Seta da acao gulosa em cada celula navegavel, para o goal atual.
@@ -252,16 +374,105 @@ def draw_policy(gv: GridView, topo: MazeTopology, env: DynamicGoalMazeEnv,
         t = torch.from_numpy(obs).to(agent.device)
         acts = q_values(agent.policy_net, t).argmax(dim=1).cpu().numpy()
 
-    from dynamic_maze_start_goal import _ADR, _ADC
-    ln = max(2, gv.cell // 3)
+    # Geometria da seta como fracao do lado da celula (mesma do renderer C).
+    pad_pct, body_w_pct, head_w_pct, body_h_pct = 0.10, 0.10, 0.35, 0.75
+    L = float(gv.cell)
+    total_len = L * (1.0 - 2.0 * pad_pct)
+    head_len = total_len * (1.0 - body_h_pct)
+    half_body_w = L * body_w_pct * 0.5
+    half_head_w = L * head_w_pct * 0.5
+
+    # Vertices relativos ao centro da celula, pre-computados por acao: a
+    # cauda fica a meio comprimento atras do centro.
+    shapes: Dict[int, ArrowVerts] = {}
+    for a in np.unique(acts):
+        ux, uy = float(_ADC[a]), float(_ADR[a])
+        if ux == 0.0 and uy == 0.0:
+            continue
+        shapes[int(a)] = arrow_verts(-ux * total_len * 0.5, -uy * total_len * 0.5,
+                                     ux, uy, total_len, half_body_w, half_head_w,
+                                     head_len)
+
     for i, a in zip(nav, acts):
         idx = int(i)
         if idx == goal:
             continue
-        r, c = topo.rc(idx)
-        cx, cy = gv.center(r, c)
-        dr, dc = int(_ADR[a]), int(_ADC[a])
-        pr.draw_line(cx, cy, cx + dc * ln, cy + dr * ln, C_ARROW)
+        shape = shapes.get(int(a))
+        if shape is None:
+            continue
+        x, y, _, _ = gv.cell_rect(*topo.rc(idx))
+        draw_arrow(shape, x + L * 0.5, y + L * 0.5, C_ARROW)
+
+
+def draw_q_panel(topo: MazeTopology, obst: Obstacles, agent: TorchDDQN,
+                 ep: Episode) -> None:
+    """Painel lateral: vizinhanca 3x3 com o agente no centro e uma seta por
+    acao, com comprimento proporcional a softmax(Q(s_atual, .)).
+
+    Usa ep.state (com historico), ou seja, exatamente o que agent.act ve.
+    """
+    sw = pr.get_screen_width()
+    sh = pr.get_screen_height() - HUD_H
+    x0 = sw - PANEL_W
+    pr.draw_rectangle(x0, 0, PANEL_W, sh, C_PANEL)
+    pr.draw_line(x0, 0, x0, sh, pr.Color(60, 64, 76, 255))
+    pr.draw_text("softmax(Q) - posicao atual", x0 + PAD, PAD, 18, C_TXT)
+
+    with torch.no_grad():
+        q = q_values(agent.policy_net, ep.state).float().reshape(-1)
+        p = torch.softmax(q, dim=0)
+    q, p = q.cpu().numpy(), p.cpu().numpy()
+    best = int(q.argmax())
+
+    # ── vizinhanca 3x3 ──────────────────────────────────────────────────────
+    table_h = 30 + 22 * len(_ACTIONS)
+    s = int(max(12, min(PANEL_W - 2 * PAD, sh - 60 - table_h) // 3))
+    gx = x0 + (PANEL_W - 3 * s) // 2
+    gy = PAD + 34
+    ar, ac = topo.rc(ep.trail[-1])
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            r, c = ar + dr, ac + dc
+            x, y = gx + (dc + 1) * s, gy + (dr + 1) * s
+            if not (0 <= r < topo.rows and 0 <= c < topo.cols):
+                pr.draw_rectangle(x, y, s, s, C_BG)
+                continue
+            idx = topo.idx(r, c)
+            draw_cell(x, y, s, obst, idx, True)
+            if idx == ep.goal_idx:
+                pr.draw_rectangle(x, y, s, s, C_GOAL)
+            elif idx == ep.start_idx:
+                pr.draw_rectangle(x, y, s, s, C_START)
+
+    cx, cy = gx + 1.5 * s, gy + 1.5 * s
+    rad = s * 0.22
+    max_len = 1.4 * s - rad                    # p=1 chega perto da borda externa
+    half_body_w, half_head_w, head_len = s * 0.05, s * 0.16, s * 0.22
+    for a in range(len(_ACTIONS)):
+        ux, uy = float(_ADC[a]), float(_ADR[a])
+        # trilho fino com o comprimento de p=1, para dar escala
+        pr.draw_line_ex(pr.Vector2(cx + ux * rad, cy + uy * rad),
+                        pr.Vector2(cx + ux * (rad + max_len), cy + uy * (rad + max_len)),
+                        1.0, pr.Color(120, 124, 140, 120))
+        length = max_len * float(p[a])
+        if length < 1.0:
+            continue
+        verts = arrow_verts(ux * rad, uy * rad, ux, uy, length,
+                            half_body_w, half_head_w, head_len)
+        draw_arrow(verts, cx, cy, C_BEST if a == best else C_ARROW)
+    pr.draw_circle(int(cx), int(cy), rad, C_AGENT)
+
+    # ── tabela ──────────────────────────────────────────────────────────────
+    # Colunas em x fixo: a fonte padrao do raylib nao e monoespacada.
+    ty = gy + 3 * s + 16
+    cols_x = (x0 + PAD, x0 + PAD + 90, x0 + PAD + 200)
+    for x, h in zip(cols_x, ("acao", "Q", "p")):
+        pr.draw_text(h, x, ty, 16, C_DIM)
+    for a, act in enumerate(_ACTIONS):
+        col = C_BEST if a == best else C_TXT
+        y = ty + 24 + 22 * a
+        for x, txt in zip(cols_x, (act.name, f"{q[a]:+.4f}", f"{p[a]:.3f}")):
+            pr.draw_text(txt, x, y, 18, col)
 
 
 def draw_hud(ep: Episode, playing: bool, speed_i: int, info: Dict[str, Any],
@@ -305,6 +516,11 @@ def draw_hud(ep: Episode, playing: bool, speed_i: int, info: Dict[str, Any],
              f"P politica[{on(flags['pol'])}]   <- -> vel")
     pr.draw_text(line4, PAD, y0 + 84, 16, pr.Color(120, 124, 140, 255))
 
+    line5 = (f"B obstaculo sob o mouse ({info.get('n_obst', 0)} colocados, "
+             f"{info.get('n_removed', 0)} paredes removidas)   "
+             f"Q painel softmax(Q)[{on(flags['qpanel'])}]")
+    pr.draw_text(line5, PAD, y0 + 106, 16, pr.Color(120, 124, 140, 255))
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Main
@@ -325,6 +541,8 @@ CONTROLES
   C                caminho otimo (BFS)
   T                rastro
   P                setas da politica
+  B                poe / tira obstaculo sob o mouse
+  Q                painel softmax(Q)
   LEFT / RIGHT     mais lento / mais rapido
   ESC              sair
 """,
@@ -369,13 +587,14 @@ if __name__ == "__main__":
     pr.init_window(WINDOW_W, WINDOW_H, f"Dynamic Maze Viewer — {maze.tag}")
     pr.set_target_fps(60)
 
-    gv = GridView(topo.rows, topo.cols)
-    ep = Episode(env, topo, agent, max_steps)
+    gv   = GridView(topo.rows, topo.cols)
+    ep   = Episode(env, topo, agent, max_steps)
+    obst = Obstacles(topo, env)
 
     playing  = False
     speed_i  = 2
     acc      = 0.0
-    flags    = {"opt": True, "trail": True, "pol": False}
+    flags    = {"opt": True, "trail": True, "pol": False, "qpanel": False}
     info     = dict(summary)
     info["model_path"] = model_path
 
@@ -411,6 +630,20 @@ if __name__ == "__main__":
             flags["trail"] = not flags["trail"]
         if pr.is_key_pressed(pr.KEY_P):
             flags["pol"] = not flags["pol"]
+        if pr.is_key_pressed(pr.KEY_B):
+            # Nao bloqueia start, goal nem a celula onde o agente esta.
+            cell = gv.mouse_cell()
+            if cell:
+                idx = topo.idx(*cell)
+                if idx not in (ep.start_idx, ep.goal_idx, ep.trail[-1]):
+                    obst.toggle(idx)
+                    ep.refresh_obs()
+                    info["n_obst"]    = int(obst.user.sum())
+                    info["n_removed"] = int((obst.orig & topo.walkable).sum())
+        if pr.is_key_pressed(pr.KEY_Q):
+            flags["qpanel"] = not flags["qpanel"]
+            gv.right = PANEL_W if flags["qpanel"] else 0
+            gv.recompute()
         if pr.is_key_pressed(pr.KEY_RIGHT):
             speed_i = max(0, speed_i - 1)
         if pr.is_key_pressed(pr.KEY_LEFT):
@@ -431,7 +664,7 @@ if __name__ == "__main__":
         pr.begin_drawing()
         pr.clear_background(C_BG)
 
-        draw_maze(gv, topo)
+        draw_maze(gv, topo, obst)
         if flags["opt"]:
             draw_optimal(gv, topo, ep.start_idx, ep.goal_idx)
         if flags["pol"]:
@@ -450,6 +683,8 @@ if __name__ == "__main__":
         cx, cy = gv.center(ar, ac)
         pr.draw_circle(cx, cy, max(2.0, gv.cell * 0.34), C_AGENT)
 
+        if flags["qpanel"]:
+            draw_q_panel(topo, obst, agent, ep)
         draw_hud(ep, playing, speed_i, info, flags)
         pr.end_drawing()
 

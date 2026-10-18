@@ -15,7 +15,10 @@ def _derive_branch_inserted_in(existing: List[int], branchs: List[int]) -> List[
     if not branchs:
         return [0] * len(existing)
     derived = [0] * len(branchs)
-    prev = 0
+    # prev comeca no PRIMEIRO valor, nao em zero: o baseline denso grava uma
+    # contagem constante (todas as camadas ativas desde o inicio) e, partindo de
+    # zero, o episodio 0 seria lido como uma insercao que nunca houve.
+    prev = branchs[0]
     for i, b in enumerate(branchs):
         derived[i] = 1 if b > prev else 0
         prev = b
